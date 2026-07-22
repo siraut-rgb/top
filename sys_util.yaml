@@ -1,0 +1,104 @@
+---
+- name: Collect AAP 2.7 Execution Node System Utilization
+  hosts: execution_nodes
+  become: true
+  gather_facts: true
+  vars:
+    report_dir: "/var/log/aap_execution_metrics"
+    fetch_to_controller: true
+    controller_report_dir: "./execution_node_reports"
+
+  tasks:
+    - name: Ensure target report directory exists on execution node
+      ansible.builtin.file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Get system uptime and load average
+      ansible.builtin.command: uptime
+      register: uptime_output
+      changed_when: false
+
+    - name: Gather Receptor service status
+      ansible.builtin.systemd_service:
+        name: receptor
+      register: receptor_service_info
+
+    - name: Gather active Podman Execution Environment container stats
+      ansible.builtin.command: podman stats --no-stream --format "json"
+      register: podman_stats_raw
+      failed_when: false
+      changed_when: false
+
+    - name: Calculate Memory Utilization Metrics
+      ansible.builtin.set_fact:
+        mem_used_mb: "{{ ansible_memtotal_mb - ansible_memfree_mb - ansible_buffers_mem_mb - ansible_cached_mem_mb }}"
+        mem_util_percent: "{{ (((ansible_memtotal_mb - ansible_memfree_mb - ansible_buffers_mem_mb - ansible_cached_mem_mb) / ansible_memtotal_mb) * 100) | round(2) }}"
+
+    - name: Process Disk Usage for Critical AAP Directories
+      ansible.builtin.set_fact:
+        disk_metrics: >-
+          {% set mounts_data = [] %}
+          {% for mount in ansible_mounts %}
+            {% set used_gb = ((mount.size_total - mount.size_available) / 1073741824) | round(2) %}
+            {% set total_gb = (mount.size_total / 1073741824) | round(2) %}
+            {% set percent_used = ((used_gb / total_gb) * 100) | round(2) if total_gb > 0 else 0 %}
+            {% set _ = mounts_data.append({
+              'mount_point': mount.mount,
+              'total_gb': total_gb,
+              'used_gb': used_gb,
+              'available_gb': (mount.size_available / 1073741824) | round(2),
+              'percent_used': percent_used
+            }) %}
+          {% endfor %}
+          {{ mounts_data }}
+
+    - name: Build Consolidated JSON Payload
+      ansible.builtin.set_fact:
+        node_report:
+          node_info:
+            hostname: "{{ ansible_fqdn }}"
+            ip_address: "{{ ansible_default_ipv4.address | default('N/A') }}"
+            os_distribution: "{{ ansible_distribution }} {{ ansible_distribution_version }}"
+            kernel: "{{ ansible_kernel }}"
+            timestamp: "{{ ansible_date_time.iso8601 }}"
+          system_utilization:
+            cpu_vcpu_count: "{{ ansible_processor_vcpus }}"
+            uptime_raw: "{{ uptime_output.stdout | trim }}"
+            memory:
+              total_mb: "{{ ansible_memtotal_mb }}"
+              used_mb: "{{ mem_used_mb }}"
+              utilization_percent: "{{ mem_util_percent }}"
+            storage_mounts: "{{ disk_metrics }}"
+          aap_components:
+            receptor_status:
+              active_state: "{{ receptor_service_info.status.ActiveState | default('unknown') }}"
+              sub_state: "{{ receptor_service_info.status.SubState | default('unknown') }}"
+            active_ee_containers: "{{ podman_stats_raw.stdout | default('[]') | from_json }}"
+
+    - name: Write summary JSON report to local execution node
+      ansible.builtin.copy:
+        content: "{{ node_report | to_nice_json }}"
+        dest: "{{ report_dir }}/metrics_{{ ansible_hostname }}_{{ ansible_date_time.date }}.json"
+        mode: '0644'
+
+    - name: Fetch report back to AAP Controller (optional)
+      ansible.builtin.fetch:
+        src: "{{ report_dir }}/metrics_{{ ansible_hostname }}_{{ ansible_date_time.date }}.json"
+        dest: "{{ controller_report_dir }}/"
+        flat: true
+      when: fetch_to_controller | bool
+
+    - name: Display Utilization Summary in Console Output
+      ansible.builtin.debug:
+        msg:
+          - "=========================================================="
+          - " AAP 2.7 EXECUTION NODE SUMMARY: {{ node_report.node_info.hostname }}"
+          - "=========================================================="
+          - " Receptor Service : {{ node_report.aap_components.receptor_status.active_state }} ({{ node_report.aap_components.receptor_status.sub_state }})"
+          - " CPU vCPUs        : {{ node_report.system_utilization.cpu_vcpu_count }}"
+          - " Memory Usage     : {{ node_report.system_utilization.memory.utilization_percent }}% ({{ node_report.system_utilization.memory.used_mb }} MB / {{ node_report.system_utilization.memory.total_mb }} MB)"
+          - " Active Containers: {{ node_report.aap_components.active_ee_containers | length }}"
+          - " Raw Uptime/Load  : {{ node_report.system_utilization.uptime_raw }}"
+          - "=========================================================="
